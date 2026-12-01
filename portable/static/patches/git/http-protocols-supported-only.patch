@@ -1,9 +1,17 @@
+Keep protocol.allow in force for libcurl's protocol lists.
+
 git lists ftp and ftps in CURLOPT_PROTOCOLS_STR and CURLOPT_REDIR_PROTOCOLS_STR
 when protocol.allow permits them. Our libcurl has HTTP and HTTPS only, and
 curl rejects a whole list naming a disabled protocol; git ignores the error
 and curl's defaults stay in force, so with GIT_ALLOW_PROTOCOL=https:ftp an
 https -> http redirect was followed. List only the protocols this libcurl
 has.
+
+curl (8.23) also rejects an empty list, so with nothing allowed (e.g.
+GIT_ALLOW_PROTOCOL=ssh, and an ssh fetch that hands http-fetch a packfile
+URI) curl's defaults applied too. An empty redirect list now sets
+CURLOPT_MAXREDIRS to 0, an empty protocol list dies, and a refused list is
+fatal.
 
 --- git-2.56.1/http.c
 +++ git-2.56.1/http.c
@@ -33,3 +41,31 @@ has.
  		return;
  	if (list->len)
  		strbuf_addch(list, ',');
+@@ -1229,12 +1244,25 @@
+ 	{
+ 		struct strbuf buf = STRBUF_INIT;
+ 
++		/*
++		 * Newer libcurl rejects an empty list and keeps its defaults,
++		 * as it does for any list it refuses: never leave them active.
++		 * No protocol to redirect to means no redirects; no protocol
++		 * at all (say protocol.allow is ssh only, and an ssh fetch
++		 * hands http-fetch a packfile URI) means no request.
++		 */
+ 		get_curl_allowed_protocols(0, &buf);
+-		curl_easy_setopt(result, CURLOPT_REDIR_PROTOCOLS_STR, buf.buf);
++		if (!buf.len)
++			curl_easy_setopt(result, CURLOPT_MAXREDIRS, 0L);
++		else if (curl_easy_setopt(result, CURLOPT_REDIR_PROTOCOLS_STR, buf.buf))
++			die("curl refused the redirect protocols '%s'", buf.buf);
+ 		strbuf_reset(&buf);
+ 
+ 		get_curl_allowed_protocols(-1, &buf);
+-		curl_easy_setopt(result, CURLOPT_PROTOCOLS_STR, buf.buf);
++		if (!buf.len)
++			die("no protocol allowed for http transport (see protocol.allow)");
++		if (curl_easy_setopt(result, CURLOPT_PROTOCOLS_STR, buf.buf))
++			die("curl refused the protocols '%s'", buf.buf);
+ 		strbuf_release(&buf);
+ 	}
+ #else

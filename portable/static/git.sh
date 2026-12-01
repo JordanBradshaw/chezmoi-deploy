@@ -22,7 +22,7 @@
 #   redirects. No dashed built-ins, Perl, Python, Tcl/Tk, gettext (English
 #   only), expat (no http push over WebDAV), PCRE or Rust; no git-daemon,
 #   http-backend or imap-send. bin/ holds git alone (upload-pack and friends
-#   are links in libexec/git-core). OpenSSL's Configure needs perl.
+#   are links in libexec/git-core). Needs perl (OpenSSL) and patch.
 #
 #   STATIC_RUNNER's static check passes OUT because readelf fails on a
 #   non-ELF file (it prints "Not an ELF file"); this recipe checks bin/git,
@@ -48,7 +48,7 @@ static_fetch_openssl
 static_fetch_curl
 
 echo "git: building $GIT_VERSION for $arch" >&2
-STATIC_TOOLS=perl static_run "$arch" "$out" "GIT_VERSION=$GIT_VERSION" "CACERT_DATE=$CACERT_DATE" <<'EOF'
+STATIC_TOOLS="perl patch" static_run "$arch" "$out" "GIT_VERSION=$GIT_VERSION" "CACERT_DATE=$CACERT_DATE" <<'EOF'
 source "$DEPS"
 build_zlib
 build_openssl

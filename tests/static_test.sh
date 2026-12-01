@@ -367,7 +367,8 @@ test_git_deps_pinned_and_fetched() {
     grep -q "https://curl.se/download/curl-8\." "$STUB_LOG" || fail "curl: $(cat "$STUB_LOG")"
 }
 
-# OpenSSL's Configure is Perl: a host with zig but no perl builds in docker.
+# OpenSSL's Configure is Perl and git is patched: a host with zig but no
+# perl or patch builds in docker.
 test_git_recipe_needs_perl() {
     stub_curl
     stub_docker
@@ -377,7 +378,10 @@ test_git_recipe_needs_perl() {
     OUTPUT="$(PATH="$STUBS" "$BASH_BIN" "$REPO_DIR/portable/static/git.sh" x86_64 "$SANDBOX/out/git.tar.gz" 2>&1)"
     local call
     call="$(grep '^docker run' "$STUB_LOG")" || fail "docker not used without perl: $OUTPUT"
-    [[ $call == *"-e STATIC_TOOLS="*perl* ]] || fail "perl not in STATIC_TOOLS: $call"
+    local tools=${call#*-e STATIC_TOOLS=}
+    tools=" ${tools%% -e *} "
+    [[ $tools == *" perl "* ]] || fail "perl not in STATIC_TOOLS:$tools"
+    [[ $tools == *" patch "* ]] || fail "patch not in STATIC_TOOLS:$tools"
 }
 
 # curl in deps.sh: HTTP and HTTPS only (no file:// either).
@@ -498,6 +502,12 @@ e2e_git() {
     assert_output_matches '^https:ftp: .*Protocol "http" (is disabled|not supported)'
     assert_output_matches '^https:ftp: http hits: 0$'
     assert_output_matches '^https:http: http hits: 1$'
+    # Nothing allowed for redirects (https only "user"): no redirect at all.
+    assert_output_matches '^redirect-none: .*([Mm]aximum \(0\) redirects|redirect)'
+    assert_output_matches '^redirect-none: http hits: 0$'
+    # Nothing allowed at all (ssh only, as for a packfile URI in an ssh
+    # fetch): http-fetch must not reach the server.
+    assert_output_matches '^ssh-only: http hits: 0$'
     return 0
 }
 
@@ -538,6 +548,16 @@ for allow in https https:ftp https:http; do
         sed "s/^/$allow: /" || true
     echo "$allow: http hits: $(cat /tmp/hits 2>/dev/null | wc -l)"
 done
+rm -f /tmp/hits
+GIT_SSL_CAINFO=/tmp/c.pem /t/git/bin/git -c protocol.https.allow=user -c protocol.http.allow=user \
+    ls-remote https://localhost:4443/r 2>&1 | sed "s/^/redirect-none: /" || true
+echo "redirect-none: http hits: $(cat /tmp/hits 2>/dev/null | wc -l)"
+rm -f /tmp/hits
+/t/git/bin/git init -q /tmp/repo
+(cd /tmp/repo && GIT_ALLOW_PROTOCOL=ssh /t/git/bin/git http-fetch \
+    --packfile=0123456789012345678901234567890123456789 --index-pack-arg=index-pack \
+    --index-pack-arg=--stdin http://localhost:8080/p.pack 2>&1 | sed "s/^/ssh-only: /") || true
+echo "ssh-only: http hits: $(cat /tmp/hits 2>/dev/null | wc -l)"
 '
 
 test_e2e_x86_64() {
