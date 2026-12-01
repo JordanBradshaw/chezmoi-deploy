@@ -24,6 +24,13 @@ NCURSES_VERSION=6.5
 NCURSES_SHA256=136d91bc269a9a5785e5f9e980bc76ab57428f604ce3e5a5a90cebc767971cc6
 LIBPCAP_VERSION=1.10.7
 LIBPCAP_SHA256=68fa62cffb974f4275641ce14c2e2d75739251f30e00e6a0900903b247d76a03
+# zlib, OpenSSL (3.5 LTS) and libcurl for git's https.
+ZLIB_VERSION=1.4
+ZLIB_SHA256=02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584
+OPENSSL_VERSION=3.5.10
+OPENSSL_SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+CURL_VERSION=8.23.0
+CURL_SHA256=8dadd7d2536a314f982ad05a651b713f426bf7d02cc2c76cffb9796f2218e6c5
 
 # static_target ARCH: the zig target triple for a bundle arch.
 static_target() {
@@ -73,11 +80,29 @@ static_fetch_libpcap() {
         "https://www.tcpdump.org/release/libpcap-$LIBPCAP_VERSION.tar.xz" "$LIBPCAP_SHA256"
 }
 
+# zlib.net/fossils keeps every release; zlib.net itself only the latest.
+static_fetch_zlib() {
+    static_fetch "zlib-$ZLIB_VERSION.tar.gz" \
+        "https://zlib.net/fossils/zlib-$ZLIB_VERSION.tar.gz" "$ZLIB_SHA256"
+}
+
+static_fetch_openssl() {
+    static_fetch "openssl-$OPENSSL_VERSION.tar.gz" \
+        "https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz" \
+        "$OPENSSL_SHA256"
+}
+
+static_fetch_curl() {
+    static_fetch "curl-$CURL_VERSION.tar.xz" \
+        "https://curl.se/download/curl-$CURL_VERSION.tar.xz" "$CURL_SHA256"
+}
+
 # The bash that runs a recipe (on stdin) in a temp dir, then checks that it
 # left a static binary at OUT_FILE. Recipes get TARGET, CC, CXX, AR, RANLIB
 # (zig; not for STATIC_ALPINE),
 # SRC (the sources), PATCHES (static/patches), DEPS (deps.sh, to source),
-# NCURSES_VERSION, LIBPCAP_VERSION, JOBS, OUT_FILE and their own variables, and `quiet CMD...`, which shows CMD's output only if it fails.
+# NCURSES_VERSION, LIBPCAP_VERSION, ZLIB_VERSION, OPENSSL_VERSION,
+# CURL_VERSION, JOBS, OUT_FILE and their own variables, and `quiet CMD...`, which shows CMD's output only if it fails.
 # shellcheck disable=SC2016 # expanded by the inner bash
 STATIC_RUNNER='
 set -euo pipefail
@@ -142,6 +167,7 @@ static_run() {
     outdir="$(cd "$(dirname "$out")" && pwd)"
     local -a env=(
         "TARGET=$target" "NCURSES_VERSION=$NCURSES_VERSION" "LIBPCAP_VERSION=$LIBPCAP_VERSION"
+        "ZLIB_VERSION=$ZLIB_VERSION" "OPENSSL_VERSION=$OPENSSL_VERSION" "CURL_VERSION=$CURL_VERSION"
         "JOBS=$(nproc 2>/dev/null || echo 4)" "STATIC_TOOLS=${STATIC_TOOLS:-}" "$@"
     )
     # Alpine builds use its native toolchain.

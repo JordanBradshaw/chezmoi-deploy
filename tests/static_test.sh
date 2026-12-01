@@ -316,7 +316,7 @@ test_recipes_pin_sources() {
         grep -q 'static_run ' "$r" || fail "${r##*/}: no static_run"
         [[ -x $r ]] || fail "${r##*/}: not executable"
     done
-    for r in ss nstat ip tc lsof nethogs iftop below tcpdump ethtool strace iperf3 socat make; do
+    for r in ss nstat ip tc lsof nethogs iftop below tcpdump ethtool strace iperf3 socat make git; do
         [[ -f $REPO_DIR/portable/static/$r.sh ]] || fail "missing recipe $r"
     done
 }
@@ -346,6 +346,37 @@ test_recipe_rejects_unknown_arch() {
     assert_output_matches "no static build for riscv64"
 }
 
+test_git_recipe_rejects_unknown_arch() {
+    OUTPUT="$("$REPO_DIR/portable/static/git.sh" riscv64 "$SANDBOX/git.tar.gz" 2>&1)"
+    STATUS=$?
+    [[ $STATUS -ne 0 ]] || fail "riscv64 accepted"
+    assert_output_matches "no static build for riscv64"
+}
+
+# git's libraries: pinned in lib.sh like ncurses, fetched from upstream.
+test_git_deps_pinned_and_fetched() {
+    stub_curl
+    sl 'for v in ZLIB OPENSSL CURL; do
+            n=${v}_VERSION s=${v}_SHA256
+            [[ ${!n} =~ ^[0-9] && ${!s} =~ ^[0-9a-f]{64}$ ]] || echo "bad pin $v"
+        done
+        static_fetch_zlib || true; static_fetch_openssl || true; static_fetch_curl || true'
+    [[ $OUTPUT != *"bad pin"* ]] || fail "$OUTPUT"
+    grep -q "https://zlib.net/.*zlib-" "$STUB_LOG" || fail "zlib: $(cat "$STUB_LOG")"
+    grep -q "https://github.com/openssl/openssl/releases/download/openssl-3\." "$STUB_LOG" || fail "openssl: $(cat "$STUB_LOG")"
+    grep -q "https://curl.se/download/curl-8\." "$STUB_LOG" || fail "curl: $(cat "$STUB_LOG")"
+}
+
+test_run_passes_git_dep_versions() {
+    stub_docker
+    sl "STATIC_NATIVE=0 static_run x86_64 '$SANDBOX/out/tool' </dev/null"
+    local call
+    call="$(grep '^docker run' "$STUB_LOG")"
+    [[ $call == *"-e ZLIB_VERSION=1"* ]] || fail "no ZLIB_VERSION: $call"
+    [[ $call == *"-e OPENSSL_VERSION=3."* ]] || fail "no OPENSSL_VERSION: $call"
+    [[ $call == *"-e CURL_VERSION=8."* ]] || fail "no CURL_VERSION: $call"
+}
+
 # ---------------------------------------------------------------------------
 # Real builds (STATIC_E2E=1)
 # ---------------------------------------------------------------------------
@@ -365,6 +396,69 @@ e2e_check() {
     # shellcheck disable=SC2086 # extra docker options
     docker run --rm ${E2E_DOCKER_ARGS:-} --platform "$platform" -v "$E2E_OUT/$arch:/t:ro" debian:12 "/t/$name" "$@" >"$SANDBOX/run.out" 2>&1 \
         || fail "$name $arch: '$name $*' failed: $(cat "$SANDBOX/run.out")"
+    return 0
+}
+
+# e2e_git ARCH PLATFORM: build git.sh's install tree for ARCH, unpack it and
+# run it from a read-only mount in a bare debian:12 (no ca-certificates):
+# exec-path scripts and templates must be found relative to bin/git, and on
+# x86_64 https must work with the shipped CA bundle and only with it.
+e2e_git() {
+    local arch=$1 platform=$2
+    local tgz="$E2E_OUT/$arch/git.tar.gz" tree="$E2E_OUT/$arch/git" f machine
+    if [[ ! -s $tgz ]]; then
+        "$REPO_DIR/portable/static/git.sh" "$arch" "$tgz" || { fail "git $arch: build failed"; return; }
+    fi
+    tar -tzf "$tgz" | grep -Eq '^/|(^|/)\.\./' && fail "git $arch: absolute or .. members in tar"
+    rm -rf "$tree"
+    mkdir -p "$tree"
+    tar -xzf "$tgz" -C "$tree" || { fail "git $arch: unpack failed"; return; }
+    case $arch in
+        x86_64) machine=X86-64 ;;
+        aarch64) machine=AArch64 ;;
+        armv7l) machine=ARM ;;
+    esac
+    for f in bin/git libexec/git-core/git-remote-http; do
+        [[ -f $tree/$f ]] || { fail "git $arch: no $f"; continue; }
+        readelf -lW "$tree/$f" | grep -q INTERP && fail "git $arch: $f not static"
+        readelf -h "$tree/$f" | grep -Eq "Machine: +.*\b$machine\b" || fail "git $arch: $f not $machine"
+        grep -qa 'cannot be represented in type' "$tree/$f" && fail "git $arch: $f built with UBSan"
+    done
+    [[ -L $tree/libexec/git-core/git-remote-https ]] || fail "git $arch: no git-remote-https link"
+    [[ -f $tree/libexec/git-core/git-submodule ]] || fail "git $arch: no git-submodule script"
+    [[ -s $tree/share/yuppssh/cacert.pem ]] || fail "git $arch: no cacert.pem"
+    [[ -d $tree/share/git-core/templates ]] || fail "git $arch: no templates"
+    [[ -e $tree/libexec/git-core/git-add ]] && fail "git $arch: dashed builtins shipped"
+    [[ -e $tree/libexec/git-core/git-imap-send ]] && fail "git $arch: server/imap programs shipped"
+    [[ -e $tree/share/man || -e $tree/share/perl5 || -e $tree/share/gitweb ]] && fail "git $arch: man/perl/gitweb shipped"
+    for f in "$tree"/bin/*; do
+        [[ ${f##*/} == git ]] || fail "git $arch: extra bin/${f##*/}"
+    done
+
+    local -a run=(docker run --rm --platform "$platform" -v "$tree:/t/git:ro" debian:12)
+    OUTPUT="$("${run[@]}" /t/git/bin/git --version 2>&1)"
+    assert_output_matches '^git version '
+    # git-submodule is a shell script in the exec-path (git-sh-setup's -h
+    # prints the usage and exits 0); description comes from the templates.
+    OUTPUT="$("${run[@]}" sh -c 'cd /tmp && /t/git/bin/git init -q r && test -f r/.git/HEAD &&
+        test -f r/.git/description && /t/git/bin/git -C r submodule -h' 2>&1)"
+    STATUS=$?
+    assert_eq "$STATUS" 0
+    assert_output_matches 'usage: git submodule'
+    # file:// runs git-upload-pack as a dashed program.
+    OUTPUT="$("${run[@]}" sh -c 'cd /tmp && g=/t/git/bin/git && $g init -q r &&
+        $g -C r -c user.name=t -c user.email=t@t commit -q --allow-empty -m first &&
+        $g clone -q file:///tmp/r c && $g -C c log --format=%s' 2>&1)"
+    assert_eq "$OUTPUT" first
+
+    [[ $arch == x86_64 ]] || return 0
+    OUTPUT="$("${run[@]}" env GIT_SSL_CAINFO=/t/git/share/yuppssh/cacert.pem \
+        /t/git/bin/git ls-remote https://github.com/git/git HEAD 2>&1)"
+    assert_output_matches '^[0-9a-f]{40}\s+HEAD$'
+    OUTPUT="$("${run[@]}" env GIT_SSL_CAINFO=/dev/null \
+        /t/git/bin/git ls-remote https://github.com/git/git HEAD 2>&1)"
+    STATUS=$?
+    [[ $STATUS -ne 0 ]] || fail "git x86_64: https worked without CA certificates: $OUTPUT"
     return 0
 }
 
@@ -391,8 +485,12 @@ test_e2e_x86_64() {
     e2e_check x86_64 linux/amd64 socat -u SYSTEM:"echo hi" STDOUT
     e2e_check x86_64 linux/amd64 make --version
     local built
-    built="$(docker run --rm -v "$E2E_OUT/x86_64:/t:ro" debian:12 sh -c 'cd /tmp && printf "all:\n\t@echo built\n" >Makefile && /t/make' 2>&1)"
-    assert_eq "$built" built
+    if [[ -x $E2E_OUT/x86_64/make ]]; then
+        built="$(docker run --rm --platform linux/amd64 -v "$E2E_OUT/x86_64:/t:ro" debian:12 \
+            sh -c 'cd /tmp && printf "all:\n\t@echo built\n" >Makefile && /t/make' 2>&1)"
+        assert_eq "$built" built
+    fi
+    e2e_git x86_64 linux/amd64
 }
 
 test_e2e_aarch64() {
@@ -415,6 +513,7 @@ test_e2e_aarch64() {
     e2e_check aarch64 linux/arm64 socat -V
     e2e_check aarch64 linux/arm64 below --help
     e2e_check aarch64 linux/arm64 make --version
+    e2e_git aarch64 linux/arm64
 }
 
 test_e2e_armv7l() {
@@ -435,6 +534,7 @@ test_e2e_armv7l() {
     e2e_check armv7l linux/arm/v7 iperf3 --version
     e2e_check armv7l linux/arm/v7 socat -V
     e2e_check armv7l linux/arm/v7 make --version
+    e2e_git armv7l linux/arm/v7
 }
 
 # ---------------------------------------------------------------------------
