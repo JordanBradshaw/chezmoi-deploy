@@ -316,7 +316,7 @@ test_recipes_pin_sources() {
         grep -q 'static_run ' "$r" || fail "${r##*/}: no static_run"
         [[ -x $r ]] || fail "${r##*/}: not executable"
     done
-    for r in ss nstat ip tc lsof nethogs iftop below tcpdump ethtool strace iperf3 socat; do
+    for r in ss nstat ip tc lsof nethogs iftop below tcpdump ethtool strace iperf3 socat make; do
         [[ -f $REPO_DIR/portable/static/$r.sh ]] || fail "missing recipe $r"
     done
 }
@@ -389,6 +389,10 @@ test_e2e_x86_64() {
     e2e_check x86_64 linux/amd64 iperf3 --version
     e2e_check x86_64 linux/amd64 socat -V
     e2e_check x86_64 linux/amd64 socat -u SYSTEM:"echo hi" STDOUT
+    e2e_check x86_64 linux/amd64 make --version
+    local built
+    built="$(docker run --rm -v "$E2E_OUT/x86_64:/t:ro" debian:12 sh -c 'cd /tmp && printf "all:\n\t@echo built\n" >Makefile && /t/make' 2>&1)"
+    assert_eq "$built" built
 }
 
 test_e2e_aarch64() {
@@ -410,6 +414,7 @@ test_e2e_aarch64() {
     e2e_check aarch64 linux/arm64 iperf3 --version
     e2e_check aarch64 linux/arm64 socat -V
     e2e_check aarch64 linux/arm64 below --help
+    e2e_check aarch64 linux/arm64 make --version
 }
 
 test_e2e_armv7l() {
@@ -429,6 +434,7 @@ test_e2e_armv7l() {
     e2e_check armv7l linux/arm/v7 strace -V
     e2e_check armv7l linux/arm/v7 iperf3 --version
     e2e_check armv7l linux/arm/v7 socat -V
+    e2e_check armv7l linux/arm/v7 make --version
 }
 
 # ---------------------------------------------------------------------------
