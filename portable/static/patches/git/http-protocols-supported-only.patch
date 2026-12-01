@@ -1,0 +1,35 @@
+git lists ftp and ftps in CURLOPT_PROTOCOLS_STR and CURLOPT_REDIR_PROTOCOLS_STR
+when protocol.allow permits them. Our libcurl has HTTP and HTTPS only, and
+curl rejects a whole list naming a disabled protocol; git ignores the error
+and curl's defaults stay in force, so with GIT_ALLOW_PROTOCOL=https:ftp an
+https -> http redirect was followed. List only the protocols this libcurl
+has.
+
+--- git-2.56.1/http.c
++++ git-2.56.1/http.c
+@@ -1061,9 +1061,24 @@
+ 	curl_easy_setopt(handle, CURLOPT_DEBUGDATA, NULL);
+ }
+ 
++/*
++ * Whether this libcurl was built with PROTO. CURLOPT_*PROTOCOLS_STR reject a
++ * whole list that names a disabled protocol (such as ftp in a libcurl built
++ * for http and https only), and the defaults then stay in force.
++ */
++static int curl_has_protocol(const char *proto)
++{
++	const char *const *p = curl_version_info(CURLVERSION_NOW)->protocols;
++
++	for (; p && *p; p++)
++		if (!strcasecmp(*p, proto))
++			return 1;
++	return 0;
++}
++
+ static void proto_list_append(struct strbuf *list, const char *proto)
+ {
+-	if (!list)
++	if (!list || !curl_has_protocol(proto))
+ 		return;
+ 	if (list->len)
+ 		strbuf_addch(list, ',');

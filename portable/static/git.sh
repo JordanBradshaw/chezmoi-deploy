@@ -17,13 +17,16 @@
 #   relative to bin/git. Members are relative (./bin/git, ...).
 #
 #   https through a static libcurl, OpenSSL and zlib from deps.sh, with no CA
-#   bundle built in: set GIT_SSL_CAINFO. No dashed built-ins, Perl, Python,
-#   Tcl/Tk, gettext (English only), expat (no http push over WebDAV), PCRE
-#   or Rust; no git-daemon, http-backend, imap-send or http-fetch. bin/ holds
-#   git alone (upload-pack and friends are links in libexec/git-core).
-#   STATIC_RUNNER's static check passes OUT because readelf fails
-#   on a non-ELF file (it prints "Not an ELF file"); this recipe checks
-#   bin/git and git-remote-http itself. See lib.sh.
+#   bundle built in: set GIT_SSL_CAINFO. patches/git makes git hand curl
+#   only the protocols this libcurl has, so protocol.allow holds for
+#   redirects. No dashed built-ins, Perl, Python, Tcl/Tk, gettext (English
+#   only), expat (no http push over WebDAV), PCRE or Rust; no git-daemon,
+#   http-backend or imap-send. bin/ holds git alone (upload-pack and friends
+#   are links in libexec/git-core). OpenSSL's Configure needs perl.
+#
+#   STATIC_RUNNER's static check passes OUT because readelf fails on a
+#   non-ELF file (it prints "Not an ELF file"); this recipe checks bin/git,
+#   git-remote-http and git-http-fetch itself. See lib.sh.
 
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -45,12 +48,15 @@ static_fetch_openssl
 static_fetch_curl
 
 echo "git: building $GIT_VERSION for $arch" >&2
-static_run "$arch" "$out" "GIT_VERSION=$GIT_VERSION" "CACERT_DATE=$CACERT_DATE" <<'EOF'
+STATIC_TOOLS=perl static_run "$arch" "$out" "GIT_VERSION=$GIT_VERSION" "CACERT_DATE=$CACERT_DATE" <<'EOF'
 source "$DEPS"
 build_zlib
 build_openssl
 build_curl
 tar -xJf "$SRC/git-$GIT_VERSION.tar.xz"
+for p in "$PATCHES"/git/*.patch; do
+    patch -s -p0 <"$p"
+done
 echo "static: building git $GIT_VERSION" >&2
 # musl: no REG_STARTEND, and an iconv that writes no BOM (as Alpine builds it).
 opts=(
@@ -68,9 +74,9 @@ quiet make -C "git-$GIT_VERSION" "${opts[@]}" DESTDIR="$work/tree" install
 cd "$work/tree"
 rm -rf share/man share/perl5 share/gitweb share/git-gui share/gitk
 find bin -mindepth 1 ! -name git -exec rm -rf {} +
-# Server side, imap (curl has no imap) and the dumb-http walker (only for
-# packfile URIs): 2.5 to 8 MB each, statically linked.
-rm -f libexec/git-core/{git-daemon,git-http-backend,git-imap-send,git-http-fetch,git-remote-ftp,git-remote-ftps}
+# Server side and imap (curl has no imap or ftp): 2.5 to 8 MB each,
+# statically linked.
+rm -f libexec/git-core/{git-daemon,git-http-backend,git-imap-send,git-remote-ftp,git-remote-ftps}
 # git runs upload-pack, receive-pack and upload-archive as dashed programs
 # (file:// clones, push to a local repo), looked up next to bin/git and in
 # the exec-path; bin/ is git alone, so link them here.
@@ -86,7 +92,7 @@ case $TARGET in
     aarch64-*) machine=AArch64 ;;
     arm-*) machine=ARM ;;
 esac
-for f in bin/git libexec/git-core/git-remote-http; do
+for f in bin/git libexec/git-core/git-remote-http libexec/git-core/git-http-fetch; do
     if readelf -lW "$f" | grep -q INTERP; then
         echo "static: $f is not statically linked" >&2
         exit 1

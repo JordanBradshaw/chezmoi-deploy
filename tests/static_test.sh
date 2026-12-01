@@ -367,6 +367,33 @@ test_git_deps_pinned_and_fetched() {
     grep -q "https://curl.se/download/curl-8\." "$STUB_LOG" || fail "curl: $(cat "$STUB_LOG")"
 }
 
+# OpenSSL's Configure is Perl: a host with zig but no perl builds in docker.
+test_git_recipe_needs_perl() {
+    stub_curl
+    stub_docker
+    stub zig 'exit 0'
+    # Every pinned source "matches" its sha256.
+    stub sha256sum "grep -hoE '[0-9a-f]{64}' '$REPO_DIR/portable/static/lib.sh' '$REPO_DIR/portable/static/git.sh' | sed \"s|\$|  \$1|\""
+    OUTPUT="$(PATH="$STUBS" "$BASH_BIN" "$REPO_DIR/portable/static/git.sh" x86_64 "$SANDBOX/out/git.tar.gz" 2>&1)"
+    local call
+    call="$(grep '^docker run' "$STUB_LOG")" || fail "docker not used without perl: $OUTPUT"
+    [[ $call == *"-e STATIC_TOOLS="*perl* ]] || fail "perl not in STATIC_TOOLS: $call"
+}
+
+# curl in deps.sh: HTTP and HTTPS only (no file:// either).
+test_curl_http_only() {
+    local f
+    for f in file ftp ldap ldaps dict telnet tftp pop3 imap smtp gopher mqtt smb rtsp ipfs websockets; do
+        grep -q -- "--disable-$f\b" "$REPO_DIR/portable/static/deps.sh" || fail "curl: no --disable-$f"
+    done
+}
+
+# git lists for curl only the schemes this libcurl has (see the patch).
+test_git_patches_apply_in_recipe() {
+    [[ -n $(compgen -G "$REPO_DIR/portable/static/patches/git/*.patch") ]] || fail "no git patches"
+    grep -q 'PATCHES"/git/\*.patch' "$REPO_DIR/portable/static/git.sh" || fail "git.sh applies no patches"
+}
+
 test_run_passes_git_dep_versions() {
     stub_docker
     sl "STATIC_NATIVE=0 static_run x86_64 '$SANDBOX/out/tool' </dev/null"
@@ -418,7 +445,8 @@ e2e_git() {
         aarch64) machine=AArch64 ;;
         armv7l) machine=ARM ;;
     esac
-    for f in bin/git libexec/git-core/git-remote-http; do
+    # git-http-fetch: the client side of packfile-URI fetches.
+    for f in bin/git libexec/git-core/git-remote-http libexec/git-core/git-http-fetch; do
         [[ -f $tree/$f ]] || { fail "git $arch: no $f"; continue; }
         readelf -lW "$tree/$f" | grep -q INTERP && fail "git $arch: $f not static"
         readelf -h "$tree/$f" | grep -Eq "Machine: +.*\b$machine\b" || fail "git $arch: $f not $machine"
@@ -459,8 +487,58 @@ e2e_git() {
         /t/git/bin/git ls-remote https://github.com/git/git HEAD 2>&1)"
     STATUS=$?
     [[ $STATUS -ne 0 ]] || fail "git x86_64: https worked without CA certificates: $OUTPUT"
+
+    # Redirects obey protocol.allow even when it names schemes this libcurl
+    # lacks (ftp): an https -> http redirect is refused, and the http server
+    # never sees a request. Offline, in the builder image (python3, openssl).
+    OUTPUT="$(docker run --rm --network none -v "$tree:/t/git:ro" \
+        "${STATIC_IMAGE:-ghcr.io/jordanbradshaw/zsh-builder:latest}" bash -c "$E2E_GIT_REDIRECT" 2>&1)"
+    assert_output_matches '^https: .*Protocol "http" (is disabled|not supported)'
+    assert_output_matches '^https: http hits: 0$'
+    assert_output_matches '^https:ftp: .*Protocol "http" (is disabled|not supported)'
+    assert_output_matches '^https:ftp: http hits: 0$'
+    assert_output_matches '^https:http: http hits: 1$'
     return 0
 }
+
+# Run by e2e_git: an https server on localhost:4443 that redirects every
+# request to http://localhost:8080, which counts the requests it gets; then
+# git ls-remote through it for several GIT_ALLOW_PROTOCOL values.
+# shellcheck disable=SC2016 # expanded in the container
+E2E_GIT_REDIRECT='
+set -e
+cd /tmp
+openssl req -x509 -newkey rsa:2048 -nodes -keyout k.pem -out c.pem -days 1 -subj /CN=localhost \
+    -addext subjectAltName=DNS:localhost >/dev/null 2>&1
+python3 - <<"PY" &
+import http.server, ssl, threading
+class Redirect(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(302)
+        self.send_header("Location", "http://localhost:8080" + self.path)
+        self.end_headers()
+    def log_message(self, *a): pass
+class Count(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        open("/tmp/hits", "a").write(self.path + "\n")
+        self.send_response(404)
+        self.end_headers()
+    def log_message(self, *a): pass
+s = http.server.HTTPServer(("127.0.0.1", 4443), Redirect)
+c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+c.load_cert_chain("c.pem", "k.pem")
+s.socket = c.wrap_socket(s.socket, server_side=True)
+threading.Thread(target=s.serve_forever, daemon=True).start()
+http.server.HTTPServer(("127.0.0.1", 8080), Count).serve_forever()
+PY
+for i in $(seq 30); do (exec 3<>/dev/tcp/127.0.0.1/8080) 2>/dev/null && break; sleep 0.2; done
+for allow in https https:ftp https:http; do
+    rm -f /tmp/hits
+    GIT_ALLOW_PROTOCOL=$allow GIT_SSL_CAINFO=/tmp/c.pem /t/git/bin/git ls-remote https://localhost:4443/r 2>&1 |
+        sed "s/^/$allow: /" || true
+    echo "$allow: http hits: $(cat /tmp/hits 2>/dev/null | wc -l)"
+done
+'
 
 test_e2e_x86_64() {
     e2e_check x86_64 linux/amd64 ss -tln

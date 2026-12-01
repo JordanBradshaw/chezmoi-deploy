@@ -47,7 +47,9 @@ build_zlib() {
 
 # libssl and libcrypto, without modules, engines' DSOs, docs and tests. The
 # default OPENSSLDIR (/usr/local/ssl) is kept: nothing there on the hosts, so
-# no foreign openssl.cnf gets loaded; callers name their CA bundle.
+# no foreign openssl.cnf gets loaded; callers name their CA bundle. Configure
+# is Perl and needs its core modules (perl-base alone lacks IPC::Cmd): list
+# perl in the recipe's STATIC_TOOLS.
 build_openssl() {
     local target
     case $TARGET in
@@ -56,6 +58,10 @@ build_openssl() {
         arm-*) target=linux-armv4 ;;
         *) echo "static: no OpenSSL target for $TARGET" >&2; return 1 ;;
     esac
+    if ! perl -MIPC::Cmd -MFile::Compare -MFile::Copy -MFindBin -e 1 2>/dev/null; then
+        echo "static: OpenSSL needs perl with its core modules (IPC::Cmd, File::Compare, ...)" >&2
+        return 1
+    fi
     echo "static: building OpenSSL $OPENSSL_VERSION" >&2
     tar -xzf "$SRC/openssl-$OPENSSL_VERSION.tar.gz"
     (cd "openssl-$OPENSSL_VERSION" &&
@@ -75,11 +81,17 @@ build_curl() {
             --without-libpsl --without-nghttp2 --without-nghttp3 --without-ngtcp2 \
             --without-brotli --without-zstd --without-libidn2 --without-libssh2 --without-libssh \
             --without-librtmp --without-libgsasl --without-gssapi \
-            --disable-ldap --disable-ldaps --disable-ftp --disable-rtsp --disable-dict \
+            --disable-file --disable-ldap --disable-ldaps --disable-ftp --disable-rtsp --disable-dict \
             --disable-telnet --disable-tftp --disable-pop3 --disable-imap --disable-smtp \
             --disable-gopher --disable-mqtt --disable-smb --disable-ipfs --disable-websockets \
             --enable-http --without-ca-bundle --without-ca-path --disable-docs --disable-manual \
             CFLAGS="-O2 -fno-sanitize=undefined" &&
         quiet make -j"$JOBS" -C lib && quiet make -C lib install && quiet make -C include install &&
         quiet make install-binSCRIPTS install-pkgconfigDATA)
+    local protocols
+    protocols="$("$PREFIX/bin/curl-config" --protocols | sort | tr '\n' ' ')"
+    if [[ $protocols != "HTTP HTTPS " ]]; then
+        echo "static: curl has protocols $protocols, not HTTP HTTPS only" >&2
+        return 1
+    fi
 }
